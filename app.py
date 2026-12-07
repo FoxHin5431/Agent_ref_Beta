@@ -61,8 +61,10 @@ Crossref, PubMed, PMC, arXiv or NASA ADS metadata.
 
 - Every named author must match, including the first author. Omitted authors
   are reported separately from wrong or inserted names.
-- With **et al.**, every author named before *et al.* must match the corresponding
-  author in the trusted record.
+- With **et al.**, each named author must match the same position in the retrieved
+  byline. Cite Them Right allows the first author's surname and initials followed
+  by *et al.* for works with four or more authors. For shorter bylines, the
+  style note appears alongside the author match without changing its score.
 - A resolved DOI with a wrong named author is sent for review.
 """
 
@@ -938,7 +940,9 @@ def build_part_by_part_df(row: pd.Series) -> pd.DataFrame:
             field = evidence.get(part["Part"].lower())
             if field:
                 part["Status"] = {"matched": "Matched", "conflicting": "Different", "unknown": "Not verified"}[field["status"]]
-                part["What this means"] = field["reason"]
+                part["What this means"] = " ".join(
+                    filter(None, (field["reason"], field.get("style_note")))
+                )
     return pd.DataFrame(rows)
 
 
@@ -1161,9 +1165,18 @@ if stored_results:
         unsafe_allow_html=True,
     )
 
+    style_note = _display_text(selected.get("Author style note")).strip()
+    lookup_match_detail = _display_text(selected.get("Lookup match detail")).strip()
     validator_notes = _display_text(selected.get("Notes"))
-    st.markdown("**Validator notes**")
-    st.info(validator_notes or "No additional validator notes were returned.")
+    note_items = [
+        item for fragment in validator_notes.split("; ")
+        if (item := fragment.strip()) and item not in (style_note, lookup_match_detail)
+    ]
+    if note_items:
+        st.markdown("**Validator notes**")
+        st.markdown("\n\n".join(f"- {item}" for item in note_items))
+    if style_note:
+        st.info(f"**Cite Them Right**\n\n{style_note}")
     st.markdown("**Check trusted source here:**")
     record_link = retrieved_record_link(selected)
     if record_link:
@@ -1294,6 +1307,9 @@ if stored_results:
                 ),
             },
         )
+        if lookup_match_detail:
+            st.markdown("**Metadata lookup**")
+            st.code(lookup_match_detail, language=None, wrap_lines=True)
         if debug_mode:
             st.markdown("**Internal validation flags**")
             debug_columns = [
