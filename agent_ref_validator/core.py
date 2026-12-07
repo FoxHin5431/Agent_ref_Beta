@@ -14,7 +14,7 @@ import os
 import threading
 import time
 
-VALIDATOR_VERSION = "2026.11.18.1"
+VALIDATOR_VERSION = "2026.12.07.4"
 # Normalize line endings so Windows and Linux identify the same source.
 VALIDATOR_SHA256 = hashlib.sha256(Path(__file__).read_text(encoding="utf-8").encode("utf-8")).hexdigest()
 
@@ -197,11 +197,47 @@ YEAR_TOKEN_RE = re.compile(
     flags=re.I,
 )
 
-ET_AL_RE = re.compile(r"\bet\s+al\.?\b", flags=re.I)
+ET_AL_PATTERN = r"\bet(?:\s*\.\s*|\s+)al\b\.?"
+ET_AL_RE = re.compile(ET_AL_PATTERN, flags=re.I)
+
+AUTHOR_NAME_INITIAL = r"[\p{Lu}\p{Lt}\p{Lo}]"
+AUTHOR_NAME_WORD = rf"{AUTHOR_NAME_INITIAL}[\p{{L}}\p{{M}}'’\x60\-]*"
+AUTHOR_FAMILY_NAME = (
+    rf"(?:(?:[Dd]e|[Dd]el|[Dd]er|[Dd]i|[Dd]a|[Dd]os|[Dd]u|"
+    rf"[Vv]an|[Vv]on|[Ll]a|[Ll]e)\s+){{0,3}}{AUTHOR_NAME_WORD}"
+)
+_AUTHOR_INITIALS = r"\p{Lu}\p{M}*\.?(?:[\s-]*\p{Lu}\p{M}*\.?){0,7}"
+_COLLECTIVE_NAME = rf"(?:{AUTHOR_NAME_WORD}\s+){{1,6}}(?:Collaboration|Consortium|Team|Group)"
+_NAMED_AUTHOR = (
+    rf"(?P<surname>{_COLLECTIVE_NAME}|{AUTHOR_FAMILY_NAME})"
+    rf"(?:\s*,\s*(?:{AUTHOR_NAME_WORD}\s+)?{_AUTHOR_INITIALS}|\s+{_AUTHOR_INITIALS}|\.(?=\s*,))?"
+)
+_ABBREVIATED_AUTHORS_RE = unicode_re.compile(
+    rf"^{_NAMED_AUTHOR}(?:\s*(?:[,;&]|\band\b)\s*{_NAMED_AUTHOR})*"
+    rf"(?:\s*[,;]\s*|\s+)(?P<abbreviation>(?i:{ET_AL_PATTERN}))"
+)
+_ABBREVIATED_AUTHOR_YEAR_RE = re.compile(rf"\s*\(\s*{YEAR_TOKEN_RE.pattern}\s*\)", re.I)
+
+
+def abbreviated_author_prefix(ref: str):
+    """Recognise the marker only after a structurally valid author list."""
+    text = strip_leading_list_marker(ref or "").lstrip(" \"'“”‘’")
+    match = _ABBREVIATED_AUTHORS_RE.match(text)
+    if match:
+        before = text[:match.start("abbreviation")].rstrip()
+        after = text[match.end():].lstrip(" ,.;")
+        # A full stop can end the byline in citations that place the year
+        # after the title. Require a comma, a year, or a visible title quote
+        # to distinguish an abbreviation from a title beginning with it.
+        if before.endswith(".") and after and not (
+            YEAR_TOKEN_RE.match(after.lstrip("( ")) or after[0] in "\"'\u2018\u201c"
+        ):
+            return None
+    return match
 
 
 def reference_uses_et_al(ref: str) -> bool:
-    return bool(ET_AL_RE.search(ref or ""))
+    return abbreviated_author_prefix(ref) is not None
 
 
 def extract_author_surnames(ref: str) -> list[str]:
@@ -215,6 +251,10 @@ def extract_author_surnames(ref: str) -> list[str]:
     if not text:
         return []
 
+    abbreviation = abbreviated_author_prefix(text)
+    if abbreviation:
+        return abbreviation.captures("surname")
+
     boundaries = []
     year_match = YEAR_TOKEN_RE.search(text)
     if year_match:
@@ -227,18 +267,14 @@ def extract_author_surnames(ref: str) -> list[str]:
     if quote_positions:
         boundaries.append(min(quote_positions))
 
-    et_al_match = ET_AL_RE.search(text)
-    if et_al_match:
-        boundaries.append(et_al_match.end())
-
     prefix = text[: min(boundaries)] if boundaries else text[:350]
     prefix = prefix.strip(" ,.;:()[]")
     if not prefix:
         return []
 
-    collective = re.match(r"^(.+?\b(?:Collaboration|Consortium|Team))(?=,|\s+et\s+al|$)", prefix, re.I)
+    collective = re.match(r"^(.+?\b(?:Collaboration|Consortium|Team))(?=,|$)", prefix, re.I)
     if collective:
-        remainder = ET_AL_RE.sub("", prefix[collective.end():]).strip(" ,.;:()")
+        remainder = prefix[collective.end():].strip(" ,.;:()")
         return [collective.group(1)] + (extract_author_surnames(remainder + " (2000)") if remainder else [])
 
     # The supplied surname-period-initials style is equivalent to a comma.
@@ -262,12 +298,9 @@ def extract_author_surnames(ref: str) -> list[str]:
     # range. This accepts accented and non-Latin letters, including combining
     # marks, while retaining the existing capitalised-name guard. ``Lo``
     # covers scripts whose letters have no upper/lower-case distinction.
-    name_initial = r"[\p{Lu}\p{Lt}\p{Lo}]"
-    name_word = rf"{name_initial}[\p{{L}}\p{{M}}'’`\-]*"
-    family_name = (
-        rf"(?:(?:[Dd]e|[Dd]el|[Dd]er|[Dd]i|[Dd]a|[Dd]os|[Dd]u|"
-        rf"[Vv]an|[Vv]on|[Ll]a|[Ll]e)\s+){{0,3}}{name_word}"
-    )
+    name_initial = AUTHOR_NAME_INITIAL
+    name_word = AUTHOR_NAME_WORD
+    family_name = AUTHOR_FAMILY_NAME
     surnames: list[str] = []
 
     # Surname-first forms: ``Paisley, M.F.`` or ``Stern, Claudio D``.
@@ -320,7 +353,7 @@ def extract_author_surnames(ref: str) -> list[str]:
 
     # Organisational author before an early year, e.g. ``The Open University``.
     if year_match and year_match.start() <= 160:
-        organisation = ET_AL_RE.sub("", text[: year_match.start()]).strip(" ,.;:()[]")
+        organisation = text[: year_match.start()].strip(" ,.;:()[]")
         if organisation and not re.search(r"\b(?:vol|volume|journal|pp?)\.?\b", organisation, re.I):
             return [organisation]
 
@@ -399,6 +432,13 @@ def extract_journal(ref: str) -> str:
     )
     if quoted_journal:
         return normalize_journal_name(quoted_journal.group(1).strip())
+    # An unquoted title can end before a one-word journal, volume and article number.
+    locator_journal = re.search(
+        r"(?<=\S)\.\s+([^\W\d_][\w-]*)\s*,\s*\d{1,4}\s*,\s*\d{5,}\.?(?=\s*(?:$|https?://))",
+        after, flags=re.I,
+    )
+    if locator_journal:
+        return normalize_journal_name(locator_journal.group(1))
     parts = re.split(r"[.,]", after)
     for i, part in enumerate(parts):
         if re.search(r"\d", part):
@@ -742,7 +782,7 @@ def surname_match(submitted_surname: str, metadata_surname: str) -> bool:
     )
 
 
-def metadata_author_surnames(authors: object) -> list[str]:
+def metadata_author_surnames(authors: object, *, preserve_positions: bool = False) -> list[str]:
     """Return comparable surnames from Crossref or PubMed author objects."""
     out = []
     for author in authors or []:
@@ -757,9 +797,14 @@ def metadata_author_surnames(authors: object) -> list[str]:
         else:
             value = str(author or "").strip()
 
+        if preserve_positions and (ET_AL_RE.fullmatch(value) or value in {"...", "\u2026"}):
+            out.append("")
+            break
         if not value:
+            if preserve_positions:
+                out.append("")
             continue
-        if re.search(
+        if not preserve_positions and re.search(
             r"\b(?:on behalf of|consortium|collaborative group|study group|staff editors?)\b",
             value,
             flags=re.I,
@@ -781,6 +826,7 @@ def compare_author_lists(
     metadata_authors: list[str],
     *,
     uses_et_al: bool = False,
+    metadata_complete: bool = True,
 ) -> dict:
     """Compare all explicitly supplied authors with trusted metadata.
 
@@ -790,13 +836,17 @@ def compare_author_lists(
     leading metadata author, while omitted names are deliberately ignored.
     """
     submitted = [a for a in submitted_authors if normalize_author_name(a)]
-    metadata = [a for a in metadata_authors if normalize_author_name(a)]
+    metadata = [a if normalize_author_name(a) else "" for a in metadata_authors]
+    if not uses_et_al:
+        metadata = [a for a in metadata if a]
+    known_metadata_count = sum(bool(name) for name in metadata)
+    metadata_complete = metadata_complete and bool(metadata) and all(metadata)
     result = {
         "ok": False,
         "method": "not checked",
         "matched_count": 0,
         "submitted_count": len(submitted),
-        "metadata_count": len(metadata),
+        "metadata_count": known_metadata_count,
         "submitted_coverage": 0.0,
         "metadata_coverage": 0.0,
         "first_author_ok": False,
@@ -808,37 +858,69 @@ def compare_author_lists(
         "wrong_names": [],
         "omitted_names": [],
         "order_changed": False,
+        "issue": "",
+        "style_note": (
+            "Cite Them Right style could not be confirmed because the retrieved author list is incomplete or its size is unknown."
+            if uses_et_al and not metadata_complete else ""
+        ),
     }
     if not submitted:
         result["method"] = "no submitted authors extracted"
         return result
-    if not metadata:
-        result["method"] = "no metadata authors"
+    if not metadata or not metadata[0]:
+        result["method"] = "first author missing from metadata" if known_metadata_count else "no metadata authors"
+        if uses_et_al:
+            result["issue"] = "The first author is unavailable in the retrieved record."
         return result
 
     result["first_author_ok"] = surname_match(submitted[0], metadata[0])
 
     if uses_et_al:
-        matched = sum(
-            1
-            for submitted_name, metadata_name in zip(submitted, metadata)
-            if surname_match(submitted_name, metadata_name)
-        )
+        matched = 0
+        unknown = 0
+        for index, name in enumerate(submitted):
+            if index < len(metadata) and metadata[index]:
+                if surname_match(name, metadata[index]):
+                    matched += 1
+                else:
+                    result["wrong_names"].append(name)
+            elif metadata_complete:
+                result["wrong_names"].append(name)
+            else:
+                unknown += 1
+
         result["matched_count"] = matched
         result["submitted_coverage"] = matched / len(submitted)
-        result["metadata_coverage"] = matched / len(metadata)
-        result["wrong_count"] = len(submitted) - matched
-        result["wrong_names"] = [name for index, name in enumerate(submitted)
-                                 if index >= len(metadata) or not surname_match(name, metadata[index])]
+        result["metadata_coverage"] = matched / known_metadata_count
+        result["wrong_count"] = len(result["wrong_names"])
         result["variant_names"] = [name for name, record in zip(submitted, metadata)
                                    if surname_match(name, record) and name != record]
         result["contradictory"] = bool(result["wrong_count"])
-        result["ok"] = bool(
-            result["first_author_ok"]
-            and matched == len(submitted)
-            and len(metadata) >= len(submitted)
-        )
-        result["method"] = "et al. named-author prefix" if result["ok"] else "et al. author mismatch"
+        result["ok"] = matched == len(submitted)
+
+        if result["contradictory"]:
+            result["method"] = "et al. author mismatch"
+        elif unknown:
+            result["method"] = "et al. named-author prefix could not be verified"
+            result["issue"] = "The retrieved record does not provide every named author position."
+        else:
+            result["method"] = "et al. named-author prefix"
+            if metadata_complete and known_metadata_count < 4:
+                byline_size = "1 author" if known_metadata_count == 1 else f"{known_metadata_count} authors"
+                result["style_note"] = (
+                    "The student reference does not meet the four-author minimum for using et al. "
+                    f"The retrieved record lists only {byline_size}. List the full byline in publication order."
+                )
+            elif metadata_complete:
+                result["style_note"] = (
+                    f"The retrieved record lists {known_metadata_count} authors. For works with "
+                    "four or more authors, give the first author's surname and initials followed "
+                    "immediately by et al., or list all authors in publication order."
+                )
+                if len(submitted) > 1:
+                    result["style_note"] = (
+                        f"Your entry names {len(submitted)} authors before et al. " + result["style_note"]
+                    )
         return result
 
     unmatched_metadata = set(range(len(metadata)))
@@ -919,8 +1001,9 @@ def author_comparison_fields(
     )
     return {
         "Extracted Authors": ", ".join(submitted_authors),
-        "Metadata Authors": ", ".join(metadata_authors),
+        "Metadata Authors": ", ".join(name for name in metadata_authors if name),
         "Uses et al.": bool(uses_et_al),
+        "Author style note": comparison["style_note"],
         "Author match method": comparison["method"],
         "Author match count": int(comparison["matched_count"]),
         "Submitted author count": int(comparison["submitted_count"]),
@@ -937,15 +1020,19 @@ def author_comparison_fields(
 
 
 def describe_author_conflicts(
-    submitted: list[str], metadata: list[str], *, uses_et_al: bool,
+    submitted: list[str], metadata: list[str], *, uses_et_al: bool, metadata_complete: bool = True,
 ) -> list[str]:
     """Explain absent and reordered names from the compared author lists."""
     details = []
     matched_positions = []
     available = set(range(len(metadata)))
     for position, name in enumerate(submitted):
-        if uses_et_al and position < len(metadata) and surname_match(name, metadata[position]):
-            continue
+        if uses_et_al:
+            if position < len(metadata):
+                if not metadata[position] or surname_match(name, metadata[position]):
+                    continue
+            elif not metadata_complete:
+                continue
         matches = [index for index, record_name in enumerate(metadata)
                    if (uses_et_al or index in available)
                    and surname_match(name, record_name)]
@@ -964,7 +1051,7 @@ def describe_author_conflicts(
             detail = (f"{name} is named as author {position + 1}, but is author "
                       f"{record_position + 1} in the retrieved record")
             if record_position > position:
-                preceding = metadata[position:record_position]
+                preceding = [name for name in metadata[position:record_position] if name]
                 if preceding:
                     detail += "; " + ", ".join(preceding) + f" appear before {name} in that record"
             details.append(detail)
@@ -1205,9 +1292,11 @@ def split_references(text: str):
             return False
         if noise_line.match(line):
             return False
+        abbreviated = _ABBREVIATED_AUTHORS_RE.match(line)
         return bool(
             ((personal_author.match(line) or vancouver_author.match(line)) and year_any.search(line))
             or entity_paren_year.match(line)
+            or (abbreviated and _ABBREVIATED_AUTHOR_YEAR_RE.match(line, abbreviated.end()))
         )
 
     def looks_like_weak_start(line: str) -> bool:
@@ -1582,6 +1671,21 @@ def parse_pubmed_pubtypes(xml_text: str) -> list[str]:
     except Exception:
         return []
 
+def parse_pubmed_author_list(xml_text: str) -> tuple[list[dict], bool]:
+    """Return the ordered PubMed byline and its declared completeness."""
+    try:
+        author_list = ET.fromstring(xml_text).find(".//MedlineCitation/Article/AuthorList")
+    except ET.ParseError:
+        return [], False
+    if author_list is None:
+        return [], False
+    authors = [
+        {"last": author.findtext("LastName"), "name": author.findtext("CollectiveName")}
+        for author in author_list.findall("Author")
+    ]
+    return authors, author_list.get("CompleteYN") == "Y"
+
+
 async def get_with_backoff(client, url, **kwargs):
     last = None
     for attempt in range(3):
@@ -1684,7 +1788,7 @@ def choose_best_crossref_item(
         it_title = get_title(it)
         it_year = get_year(it)
         it_jnl = (it.get("container-title") or [""])[0]
-        fams = metadata_author_surnames(it.get("author", []))
+        fams = metadata_author_surnames(it.get("author", []), preserve_positions=submitted_uses_et_al)
 
         title_sim = similar(title, it_title) if (title and it_title) else 0.0
         year_ok = bool(y_ref is not None and it_year is not None and abs(it_year - y_ref) <= tol)
@@ -1884,8 +1988,8 @@ async def validate_single_ref(client, ref, debug_mode=False, check_reviews: bool
     review_source = ""
     review_notes = ""
 
-    ref = strip_leading_list_marker(ref or "")
-    ref = normalise_broken_url_spacing(ref)
+    original_ref = ref or ""
+    ref = normalise_broken_url_spacing(strip_leading_list_marker(original_ref))
 
     ref_clean = clean_ref(ref)
     submitted_authors = extract_author_surnames(ref_clean)
@@ -1927,8 +2031,10 @@ async def validate_single_ref(client, ref, debug_mode=False, check_reviews: bool
     title_match_confidence = 0.0
     title_match_method = "no metadata title"
 
+    raw_metadata_authors = []
+    pubmed_author_pmid = ""
+    pubmed_author_xml = ""
     metadata_authors = []
-    metadata_authors_issue = ""
     lookup_issue = ""
     author_parse_issue = author_extraction_issue(ref_clean, submitted_authors)
     author_comparison = compare_author_lists(
@@ -1961,7 +2067,7 @@ async def validate_single_ref(client, ref, debug_mode=False, check_reviews: bool
         manual_review_web = False
     if manual_review_web:
         return {
-            "Reference": ref,
+            "Reference": original_ref,
             "Validator Version": VALIDATOR_VERSION,
             "Validator SHA256": VALIDATOR_SHA256,
             "Extracted DOI": "",
@@ -2001,7 +2107,7 @@ async def validate_single_ref(client, ref, debug_mode=False, check_reviews: bool
     if not physics_route and not (doi_val or pmid_val or pmcid_val) and primary_domain and not scholarly_like:
         label = "📄 Web Source (trusted)" if trusted_web else "📄 Web Source"
         return {
-            "Reference": ref,
+            "Reference": original_ref,
             "Validator Version": VALIDATOR_VERSION,
             "Validator SHA256": VALIDATOR_SHA256,
             "Extracted DOI": "",
@@ -2066,8 +2172,7 @@ async def validate_single_ref(client, ref, debug_mode=False, check_reviews: bool
                     or item.get("created", {}).get("date-parts", [[None]])[0][0]
                 )
                 crossref_year = str(cr_year or "")
-                metadata_authors = metadata_author_surnames(item.get("author", []))
-                metadata_authors_issue = metadata_author_issue(item.get("author", []))
+                raw_metadata_authors = item.get("author", [])
                 it_title = (item.get("title") or [""])[0]
                 metadata_title = it_title
 
@@ -2115,12 +2220,6 @@ async def validate_single_ref(client, ref, debug_mode=False, check_reviews: bool
                     tol = 1 if year_value <= 1990 else 2
                     year_ok = abs(y_cr - year_value) <= tol
 
-                author_comparison = compare_author_lists(
-                    submitted_authors,
-                    metadata_authors,
-                    uses_et_al=submitted_uses_et_al,
-                )
-                author_ok = author_comparison["ok"]
                 journal_ok = journals_match(ref_journal, crossref_journal)
                 title_threshold = 0.78 if (year_value is not None and year_value <= 1990) else 0.75
                 title_ok, title_similarity_score, title_match_method, title_match_confidence = evaluate_title_match(
@@ -2145,6 +2244,7 @@ async def validate_single_ref(client, ref, debug_mode=False, check_reviews: bool
             if resp.status_code == 200:
                 summary = resp.json().get("result", {}).get(pmid_val, {})
                 pubmed_id = pmid_val
+                pubmed_author_pmid = pmid_val
                 pubmed_journal = summary.get("fulljournalname", "")
                 pubmed_year = summary.get("pubdate", "")
                 metadata_title = str(summary.get("title") or "")
@@ -2154,14 +2254,7 @@ async def validate_single_ref(client, ref, debug_mode=False, check_reviews: bool
                 m_year = re.search(r"\b(1[89]\d{2}|20\d{2})\b", str(pubmed_year))
                 year_ok = bool(year_value is not None and m_year and year_value == int(m_year.group(1)))
 
-                metadata_authors = metadata_author_surnames(summary.get("authors", []))
-                metadata_authors_issue = metadata_author_issue(summary.get("authors", []))
-                author_comparison = compare_author_lists(
-                    submitted_authors,
-                    metadata_authors,
-                    uses_et_al=submitted_uses_et_al,
-                )
-                author_ok = author_comparison["ok"]
+                raw_metadata_authors = summary.get("authors", [])
                 journal_ok = journals_match(ref_journal, pubmed_journal)
                 title_ok, title_similarity_score, title_match_method, title_match_confidence = evaluate_title_match(
                     title,
@@ -2174,7 +2267,8 @@ async def validate_single_ref(client, ref, debug_mode=False, check_reviews: bool
                 if check_reviews:
                     resp_xml = await fetch_pubmed_efetch_xml(client, pmid_val)
                     if resp_xml.status_code == 200:
-                        pubtypes = parse_pubmed_pubtypes(resp_xml.text)
+                        pubmed_author_xml = resp_xml.text
+                        pubtypes = parse_pubmed_pubtypes(pubmed_author_xml)
                         rflag, rnote = classify_review_from_pubtypes(pubtypes)
                         is_review = bool(rflag)
                         review_source = "PubMed publication types"
@@ -2198,14 +2292,7 @@ async def validate_single_ref(client, ref, debug_mode=False, check_reviews: bool
                 m_year = re.search(r"\b(1[89]\d{2}|20\d{2})\b", pubmed_year)
                 year_ok = bool(year_value is not None and m_year and year_value == int(m_year.group(1)))
 
-                metadata_authors = metadata_author_surnames(summary.get("authors") or [])
-                metadata_authors_issue = metadata_author_issue(summary.get("authors") or [])
-                author_comparison = compare_author_lists(
-                    submitted_authors,
-                    metadata_authors,
-                    uses_et_al=submitted_uses_et_al,
-                )
-                author_ok = author_comparison["ok"]
+                raw_metadata_authors = summary.get("authors") or []
                 journal_ok = journals_match(ref_journal, pubmed_journal)
                 title_ok, title_similarity_score, title_match_method, title_match_confidence = evaluate_title_match(
                     title,
@@ -2221,13 +2308,15 @@ async def validate_single_ref(client, ref, debug_mode=False, check_reviews: bool
                 for a in articleids:
                     if isinstance(a, dict) and str(a.get("idtype", "")).lower() == "pmid":
                         pmid_from_pmc = str(a.get("value", "")).strip()
+                        pubmed_author_pmid = pmid_from_pmc
                         break
 
             if check_reviews:
                 if pmid_from_pmc:
                     resp_xml = await fetch_pubmed_efetch_xml(client, pmid_from_pmc)
                     if resp_xml.status_code == 200:
-                        pubtypes = parse_pubmed_pubtypes(resp_xml.text)
+                        pubmed_author_xml = resp_xml.text
+                        pubtypes = parse_pubmed_pubtypes(pubmed_author_xml)
                         rflag, rnote = classify_review_from_pubtypes(pubtypes)
                         is_review = bool(rflag)
                         review_source = "PubMed publication types (via PMCID)"
@@ -2263,8 +2352,7 @@ async def validate_single_ref(client, ref, debug_mode=False, check_reviews: bool
                         crossref_journal = (item.get("container-title") or [""])[0]
                         iss = item.get("issued", {}).get("date-parts", [[None]])[0][0]
                         crossref_year = str(iss or "")
-                        metadata_authors = metadata_author_surnames(item.get("author", []))
-                        metadata_authors_issue = metadata_author_issue(item.get("author", []))
+                        raw_metadata_authors = item.get("author", [])
                         it_title = (item.get("title") or [""])[0]
                         metadata_title = it_title
 
@@ -2285,12 +2373,6 @@ async def validate_single_ref(client, ref, debug_mode=False, check_reviews: bool
                         if year_value is not None and crossref_year.isdigit():
                             y_cr = int(crossref_year)
                             year_ok = abs(y_cr - year_value) <= (1 if year_value <= 1990 else 2)
-                        author_comparison = compare_author_lists(
-                            submitted_authors,
-                            metadata_authors,
-                            uses_et_al=submitted_uses_et_al,
-                        )
-                        author_ok = author_comparison["ok"]
                         journal_ok = journals_match(ref_journal, crossref_journal)
                         title_threshold = 0.78 if (year_value is not None and year_value <= 1990) else 0.75
                         title_ok, title_similarity_score, title_match_method, title_match_confidence = evaluate_title_match(
@@ -2342,8 +2424,7 @@ async def validate_single_ref(client, ref, debug_mode=False, check_reviews: bool
                             crossref_journal = (item.get("container-title") or [""])[0]
                             iss = item.get("issued", {}).get("date-parts", [[None]])[0][0]
                             crossref_year = str(iss or "")
-                            metadata_authors = metadata_author_surnames(item.get("author", []))
-                            metadata_authors_issue = metadata_author_issue(item.get("author", []))
+                            raw_metadata_authors = item.get("author", [])
                             it_title = (item.get("title") or [""])[0]
                             metadata_title = it_title
 
@@ -2363,12 +2444,6 @@ async def validate_single_ref(client, ref, debug_mode=False, check_reviews: bool
                             if year_value is not None and crossref_year.isdigit():
                                 y_cr = int(crossref_year)
                                 year_ok = abs(y_cr - year_value) <= (1 if year_value <= 1990 else 2)
-                            author_comparison = compare_author_lists(
-                                submitted_authors,
-                                metadata_authors,
-                                uses_et_al=submitted_uses_et_al,
-                            )
-                            author_ok = author_comparison["ok"]
                             journal_ok = journals_match(ref_journal, crossref_journal)
                             title_threshold = 0.78 if (year_value is not None and year_value <= 1990) else 0.75
                             title_ok, title_similarity_score, title_match_method, title_match_confidence = evaluate_title_match(
@@ -2408,9 +2483,7 @@ async def validate_single_ref(client, ref, debug_mode=False, check_reviews: bool
         if doi_val and doi_val.casefold() in [value.casefold() for value in physics_record.get("dois", [])]:
             physics_record = dict(physics_record, doi=doi_val)
         metadata_title = physics_record["title"]
-        metadata_authors = physics_record["authors"]
-        author_comparison = compare_author_lists(submitted_authors, metadata_authors, uses_et_al=submitted_uses_et_al)
-        author_ok = author_comparison["ok"]
+        raw_metadata_authors = physics_record["authors"]
         title_ok, title_similarity_score, title_match_method, title_match_confidence = evaluate_title_match(
             title, metadata_title, ref_clean)
         year_ok = str(year_value) in physics_record["years"]
@@ -2440,9 +2513,43 @@ async def validate_single_ref(client, ref, debug_mode=False, check_reviews: bool
                        "PubMed/PMC " + pubmed_id if pubmed_id else "bibliographic lookup")
     if physics_record:
         metadata_source = physics_record["source"] + " " + physics_record["id"]
+    # PubMed and ADS summary author lists do not confirm completeness.
+    metadata_authors_complete = not pubmed_id and (
+        not physics_record or physics_record["source"] != "NASA ADS"
+    )
+    if submitted_uses_et_al and pubmed_author_pmid and not physics_record:
+        if not pubmed_author_xml:
+            try:
+                response = await fetch_pubmed_efetch_xml(client, pubmed_author_pmid)
+                if response.status_code == 200:
+                    pubmed_author_xml = response.text
+            except Exception:
+                # Retain the summary for name comparison if the optional byline lookup fails.
+                pass
+        pubmed_authors, metadata_authors_complete = parse_pubmed_author_list(pubmed_author_xml)
+        if pubmed_authors:
+            raw_metadata_authors = pubmed_authors
+
+    metadata_authors_issue = metadata_author_issue(raw_metadata_authors)
+    if physics_record and not submitted_uses_et_al:
+        metadata_authors = raw_metadata_authors
+    else:
+        metadata_authors = metadata_author_surnames(
+            raw_metadata_authors, preserve_positions=submitted_uses_et_al,
+        )
+    metadata_authors_complete = (
+        metadata_authors_complete and not metadata_authors_issue
+        and bool(metadata_authors) and all(metadata_authors)
+    )
+    author_comparison = compare_author_lists(
+        submitted_authors, metadata_authors, uses_et_al=submitted_uses_et_al,
+        metadata_complete=metadata_authors_complete,
+    )
+    author_ok = author_comparison["ok"]
     field_evidence = {
         "authors": comparison_evidence(submitted_authors, metadata_authors, author_ok,
-            issue=author_parse_issue or metadata_authors_issue, source=metadata_source),
+            issue=author_parse_issue or metadata_authors_issue or author_comparison["issue"],
+            source=metadata_source),
         "title": comparison_evidence(title, metadata_title, title_ok, source=metadata_source),
         "year": comparison_evidence(year_value, metadata_year_value, year_ok, source=metadata_source),
         "journal": comparison_evidence(ref_journal, metadata_journal, journal_ok,
@@ -2451,6 +2558,11 @@ async def validate_single_ref(client, ref, debug_mode=False, check_reviews: bool
         "issue": comparison_evidence(ref_issue, cr_issue, issue_ok, source=metadata_source),
         "pages": comparison_evidence(ref_pages, cr_pages, pages_ok, source=metadata_source),
     }
+    if submitted_uses_et_al:
+        authors_evidence = field_evidence["authors"]
+        authors_evidence["style_note"] = author_comparison["style_note"]
+        if authors_evidence["status"] == "matched":
+            authors_evidence["reason"] = "Every named author matches the retrieved record in publication order."
     if physics_record:
         field_evidence["year"]["metadata"] = metadata_year
         if arxiv_id or ads_id:
@@ -2503,9 +2615,18 @@ async def validate_single_ref(client, ref, debug_mode=False, check_reviews: bool
     if field_evidence["authors"]["status"] == "conflicting":
         details = describe_author_conflicts(
             submitted_authors, metadata_authors, uses_et_al=submitted_uses_et_al,
+            metadata_complete=metadata_authors_complete,
         )
         if details:
             reason = (reason + "; " if reason else "") + "; ".join(details)
+            if submitted_uses_et_al:
+                field_evidence["authors"]["reason"] = ". ".join(details) + "."
+    if submitted_uses_et_al:
+        authors_evidence = field_evidence["authors"]
+        if authors_evidence["status"] in {"matched", "unknown"}:
+            reason = (reason + "; " if reason else "") + authors_evidence["reason"]
+        if authors_evidence["style_note"]:
+            reason = (reason + "; " if reason else "") + authors_evidence["style_note"]
     if author_comparison["variant_names"] and field_evidence["authors"]["status"] == "matched":
         reason = (reason + "; " if reason else "") + "minor author spelling variant: " + ", ".join(author_comparison["variant_names"])
 
@@ -2519,11 +2640,15 @@ async def validate_single_ref(client, ref, debug_mode=False, check_reviews: bool
         reason = (
             reason
             + ("; " if reason else "")
-            + "derived DOI used for metadata only; no DOI points awarded"
+            + "No DOI was provided in the student reference.; "
+            + "A DOI was found and used to check the student reference against the retrieved record."
         ).strip("; ")
 
+    lookup_match_detail = ""
     if (not doi_val and not pmid_val) and 'match_reason' in locals() and match_reason:
         reason = (reason + ("; " if reason else "") + match_reason)
+        if match_reason.startswith(("accepted:", "accepted (fielded):")):
+            lookup_match_detail = match_reason
 
     if (not doi_val and not pmid_val) and primary_domain and looks_scholarly_like(ref_clean):
         if result in {CITATION_DETAILS_LABEL, MAJOR_MISMATCH_LABEL}:
@@ -2543,7 +2668,7 @@ async def validate_single_ref(client, ref, debug_mode=False, check_reviews: bool
         reason = (reason + "; " if reason else "") + "Checked against " + metadata_source
 
     return {
-        "Reference": ref,
+        "Reference": original_ref,
             "Validator Version": VALIDATOR_VERSION,
             "Validator SHA256": VALIDATOR_SHA256,
         "Metadata Source": physics_record["source"] if physics_record else ("Crossref" if crossref_doi else "PubMed/PMC" if pubmed_id else ""),
@@ -2587,6 +2712,7 @@ async def validate_single_ref(client, ref, debug_mode=False, check_reviews: bool
         "Validation Result": result,
         "Raw Result": result,
         "Notes": reason,
+        "Lookup match detail": lookup_match_detail,
         "AI URL flag": ai_url_flag,
         "AL notes": ai_url_notes,
         "Domain": primary_domain,

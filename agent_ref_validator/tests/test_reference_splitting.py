@@ -8,7 +8,33 @@ from core_loader import load_beta_core
 core = load_beta_core()
 
 
+POSTPARTUM_REFERENCES = (
+    "Aas., et al. (2020). Biological stress response in women at risk of postpartum psychosis: "
+    "The role of life events and inflammation. Psychoneuroendocrinology, 113, 104558.",
+    "Bergink., et al. (2011). Prevalence of autoimmune thyroid dysfunction in postpartum psychosis. "
+    "The British Journal of Psychiatry, 198(4), 264\u2013268.",
+    "Hazelgrove., et al. (2021). Risk factors for postpartum relapse in women at risk of postpartum psychosis: "
+    "The role of psychosocial stress and the biological stress system. Psychoneuroendocrinology, 128, 105218.",
+    "Wesseloo., et al. (2016). Risk of Postpartum Relapse in Bipolar Disorder and Postpartum Psychosis: "
+    "A Systematic Review and Meta-Analysis. American Journal of Psychiatry, 173(2), pp. 117-127",
+)
+
+
 class ReferenceSplittingTests(unittest.TestCase):
+    def test_abbreviated_author_starts_split_paste_even_after_article_numbers(self) -> None:
+        for separator in ("\n", "\n\n", "\r\n", "\\\n\\\n"):
+            with self.subTest(separator=separator):
+                pasted = separator.join(POSTPARTUM_REFERENCES)
+                references = core.split_references(pasted)
+                self.assertEqual(len(references), 4)
+                for reference, original in zip(references, POSTPARTUM_REFERENCES):
+                    self.assertTrue(reference.startswith(original))
+
+    def test_one_word_journal_after_unquoted_title_with_article_number(self) -> None:
+        for reference in (POSTPARTUM_REFERENCES[0], POSTPARTUM_REFERENCES[2]):
+            with self.subTest(reference=reference):
+                self.assertEqual(core.extract_journal(reference), "psychoneuroendocrinology")
+
     def test_inline_numbered_vancouver_references_split_without_splitting_citation_numbers(self) -> None:
         pasted = (
             "Bekaii-Saab TS, Yaeger R, Spira AI, et al. Adagrasib in Advanced Solid Tumors "

@@ -33,7 +33,7 @@ class RecordLinkTests(unittest.TestCase):
 
     def test_trusted_source_prompt_follows_notes(self):
         source = APP_PATH.read_text(encoding="utf-8")
-        self.assertLess(source.index('st.info(validator_notes'),
+        self.assertLess(source.index('st.markdown("**Validator notes**")'),
                         source.index('st.markdown("**Check trusted source here:**")'))
 
 

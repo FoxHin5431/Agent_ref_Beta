@@ -165,7 +165,8 @@ class DerivedDoiPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["journal_ok"])
         self.assertNotEqual(result["Validation Result"], "✅ Sufficient match")
         self.assertEqual(result["Score"], 10)
-        self.assertIn("derived DOI used for metadata only", result["Notes"])
+        self.assertIn("No DOI was provided in the student reference.", result["Notes"])
+        self.assertIn("A DOI was found and used to check the student reference", result["Notes"])
         self.assertIn("journal mismatch", result["Notes"])
 
     async def test_paisley_major_conflicts_override_score_based_suspicious_result(self) -> None:
@@ -181,7 +182,8 @@ class DerivedDoiPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["metadata_conflicts"], "journal, volume, issue, pages")
         self.assertEqual(result["Validation Result"], "🔴 Major mismatch")
         self.assertIn("major metadata conflict", result["Notes"])
-        self.assertIn("derived DOI used for metadata only", result["Notes"])
+        self.assertIn("No DOI was provided in the student reference.", result["Notes"])
+        self.assertIn("A DOI was found and used to check the student reference", result["Notes"])
 
     async def test_valid_doi_less_reference_can_pass_from_metadata_fields(self) -> None:
         result = await self.run_with_candidate(
@@ -195,7 +197,8 @@ class DerivedDoiPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["author_ok"])
         self.assertTrue(result["journal_ok"])
         self.assertEqual(result["Validation Result"], "✅ Sufficient match")
-        self.assertIn("derived DOI used for metadata only", result["Notes"])
+        self.assertIn("No DOI was provided in the student reference.", result["Notes"])
+        self.assertIn("A DOI was found and used to check the student reference", result["Notes"])
 
 
 if __name__ == "__main__":
