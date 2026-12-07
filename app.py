@@ -1,5 +1,6 @@
 # Agent Ref interface. Validation lives in agent_ref_validator/core.py.
 import streamlit as st
+from feedback import render_feedback
 import os
 import pandas as pd
 import re
@@ -548,6 +549,7 @@ with st.sidebar:
         "https://agent-ref-regex-inspector.streamlit.app/",
         use_container_width=True,
     )
+    render_feedback()
 
 st.markdown(
     """
